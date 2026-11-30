@@ -17,11 +17,17 @@
 #define DC_BOARD_NUM_PORTS     6
 #define MAX_MEASURABLE_CURRENT 6.25f  // [A]
 
-/* Each port can be on or off */
+/* Port index convention:
+** - Internal code (arrays, masks, getTimerCCR, cal.currentLimits) uses 0-indexed ports 0..5.
+** - User-facing side (pN / CAL N commands, Status, StatusDef, OutputDef, uptime names) uses
+**   1-indexed ports 1..6.
+** - Convert only at the boundary: -1 on input, +1 on output. */
+
+/* Port output on: 0-indexed port x (0..5) -> bit x (bits 0-5) */
 #define DC_BOARD_PORT_x_STATUS_Msk(x) (1U << (x))
 #define DC_BOARD_PORTS_STATUS_Msk     ((1U << DC_BOARD_NUM_PORTS) - 1U)
 
-/* Per-channel e-fuse overcurrent bits (1-indexed port x occupies bit 6+x, i.e. bits 7–12) */
+/* Port e-fuse tripped: 0-indexed port x (0..5) -> bit 6+x (bits 6-11) */
 #define DC_EFUSE_OVERCURRENT_Msk(x)  (1UL << (DC_BOARD_NUM_PORTS + (uint32_t)(x)))
 #define DC_EFUSE_OVERCURRENT_ALL_Msk (0x3FUL << DC_BOARD_NUM_PORTS)
 

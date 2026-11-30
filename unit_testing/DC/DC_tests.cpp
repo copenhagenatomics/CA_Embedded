@@ -138,12 +138,12 @@ TEST_F(DCBoard, goldenPath) {
 TEST_F(DCBoard, printStatus) {
     statusPrintoutTest(sst, {
         "The board is operating normally.\r",
-        "Port 0: On: 0, PWM percent: 0\r",
         "Port 1: On: 0, PWM percent: 0\r",
         "Port 2: On: 0, PWM percent: 0\r",
         "Port 3: On: 0, PWM percent: 0\r",
         "Port 4: On: 0, PWM percent: 0\r",
-        "Port 5: On: 0, PWM percent: 0\r"
+        "Port 5: On: 0, PWM percent: 0\r",
+        "Port 6: On: 0, PWM percent: 0\r"
     });
 
     writeBoardMessage("p2 on\n");
@@ -154,12 +154,12 @@ TEST_F(DCBoard, printStatus) {
     EXPECT_FLUSH_USB(ElementsAre(
         "Start of board status:\r",
         "The board is operating normally.\r",
-        "Port 0: On: 0, PWM percent: 0\r",
-        "Port 1: On: 1, PWM percent: 999\r",
-        "Port 2: On: 0, PWM percent: 0\r",
-        "Port 3: On: 1, PWM percent: 999\r",
-        "Port 4: On: 0, PWM percent: 0\r",
-        "Port 5: On: 1, PWM percent: 999\r",
+        "Port 1: On: 0, PWM percent: 0\r",
+        "Port 2: On: 1, PWM percent: 999\r",
+        "Port 3: On: 0, PWM percent: 0\r",
+        "Port 4: On: 1, PWM percent: 999\r",
+        "Port 5: On: 0, PWM percent: 0\r",
+        "Port 6: On: 1, PWM percent: 999\r",
         "End of board status.\r"));
 }
 
@@ -582,6 +582,7 @@ TEST_F(DCBoard, testPortShutOffAtUSBDisconnect) {
     }
 }
 
+/* DC_EFUSE_OVERCURRENT_Msk() takes a 0-indexed port: Msk(0) = port 1 = "p1". */
 TEST_F(DCBoard, efuse_tripOnOvercurrent) {
     dcSetup();
     goToTick(1);
@@ -596,11 +597,11 @@ TEST_F(DCBoard, efuse_tripOnOvercurrent) {
     simTicks(300);
 
     uint32_t status = flushAndGetUSBStatus();
-    EXPECT_TRUE(status & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_TRUE(status & DC_EFUSE_OVERCURRENT_Msk(0));
     EXPECT_TRUE(status & BS_OVER_CURRENT_Msk);
     EXPECT_EQ(*getTimerCCR(0), 0);
     /* Other channels must not be affected */
-    for (int i = 2; i <= DC_BOARD_NUM_PORTS; i++) {
+    for (int i = 1; i < DC_BOARD_NUM_PORTS; i++) {
         EXPECT_FALSE(status & DC_EFUSE_OVERCURRENT_Msk(i));
     }
 }
@@ -617,7 +618,7 @@ TEST_F(DCBoard, efuse_noTripBelowLimit) {
     simTicks(2000);
 
     EXPECT_EQ(*getTimerCCR(0), 999);
-    EXPECT_FALSE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_FALSE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
 }
 
 TEST_F(DCBoard, efuse_clearOnNextCommand) {
@@ -629,14 +630,14 @@ TEST_F(DCBoard, efuse_clearOnNextCommand) {
     EXPECT_EQ(*getTimerCCR(0), 999);
     setADCChannelBuffer(0, ADC_OVERCURRENT);
     simTicks(300);
-    ASSERT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    ASSERT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
 
     /* Drop current to safe level */
     setADCChannelBuffer(0, ADC_SAFE_CURRENT);
     simTicks(200);
 
     /* Bit must still be set — only a command clears it */
-    EXPECT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
 
     /* New command clears the bit and re-enables the channel */
     writeBoardMessage("p1 on 10\n");
@@ -644,7 +645,7 @@ TEST_F(DCBoard, efuse_clearOnNextCommand) {
 
     EXPECT_EQ(*getTimerCCR(0), 999);
     uint32_t status = flushAndGetUSBStatus();
-    EXPECT_FALSE(status & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_FALSE(status & DC_EFUSE_OVERCURRENT_Msk(0));
     EXPECT_FALSE(status & BS_OVER_CURRENT_Msk);
 }
 
@@ -668,12 +669,12 @@ TEST_F(DCBoard, efuse_buttonHeldThroughTrip) {
 
     /* Channel must be off — efuse wins over held button */
     EXPECT_EQ(*getTimerCCR(0), 0);
-    EXPECT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
 
     /* Channel must stay off while button remains held */
     simTicks(200);
     EXPECT_EQ(*getTimerCCR(0), 0);
-    EXPECT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
 }
 
 TEST_F(DCBoard, efuse_buttonPressAfterTripClearsAndEnables) {
@@ -685,7 +686,7 @@ TEST_F(DCBoard, efuse_buttonPressAfterTripClearsAndEnables) {
     EXPECT_EQ(*getTimerCCR(0), 999);
     setADCChannelBuffer(0, ADC_OVERCURRENT);
     simTicks(300);
-    ASSERT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    ASSERT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
     EXPECT_EQ(*getTimerCCR(0), 0);
 
     /* Drop to safe current */
@@ -693,13 +694,13 @@ TEST_F(DCBoard, efuse_buttonPressAfterTripClearsAndEnables) {
     simTicks(200);
 
     /* Error bit must still be set — only a command clears it */
-    ASSERT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    ASSERT_TRUE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
 
     /* Button press is a command: clears error and enables channel */
     stmSetGpio(buttonGpio[0], false);
     simTicks(100);
     uint32_t status = flushAndGetUSBStatus();
-    EXPECT_FALSE(status & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_FALSE(status & DC_EFUSE_OVERCURRENT_Msk(0));
     EXPECT_FALSE(status & BS_OVER_CURRENT_Msk);
     EXPECT_EQ(*getTimerCCR(0), 999);
 
@@ -723,7 +724,52 @@ TEST_F(DCBoard, efuse_configurableLimit) {
     /* Must not trip — current is above default 6 A but below the new 6.1 A limit */
     simTicks(2000);
 
-    EXPECT_FALSE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(1));
+    EXPECT_FALSE(flushAndGetUSBStatus() & DC_EFUSE_OVERCURRENT_Msk(0));
+}
+
+/* Hard-coded hex (not the macro): detects an index offset in the mask or its callers. */
+TEST_F(DCBoard, efuse_port6TripBit) {
+    dcSetup();
+    goToTick(1);
+
+    /* Trip the e-fuse on port 6 (ADC channel 5) */
+    writeBoardMessage("p6 on 30\n");
+    EXPECT_EQ(*getTimerCCR(5), 999);
+    setADCChannelBuffer(5, ADC_OVERCURRENT);
+    simTicks(300);
+
+    /* Port 6 e-fuse is bit 11. Bit 12 is outside the DC bit map and must stay clear. */
+    uint32_t status = flushAndGetUSBStatus();
+    EXPECT_EQ(status & 0x00000FC0U, 0x00000800U);
+    EXPECT_FALSE(status & 0x00001000U);
+    EXPECT_TRUE(status & BS_OVER_CURRENT_Msk);
+    EXPECT_EQ(*getTimerCCR(5), 0);
+}
+
+TEST_F(DCBoard, efuse_otherPortCmdKeepsOverCurrent) {
+    dcSetup();
+    goToTick(1);
+
+    /* Trip the e-fuse on port 6 (ADC channel 5) */
+    writeBoardMessage("p6 on 30\n");
+    setADCChannelBuffer(5, ADC_OVERCURRENT);
+    simTicks(300);
+    ASSERT_TRUE(flushAndGetUSBStatus() & 0x00000800U);
+
+    /* Drop to safe current, so only the latched bits remain */
+    setADCChannelBuffer(5, ADC_SAFE_CURRENT);
+    simTicks(200);
+    ASSERT_TRUE(flushAndGetUSBStatus() & 0x00000800U);
+
+    /* A command on port 1 must not clear port 6 e-fuse or the generic over-current bit */
+    writeBoardMessage("p1 on 30\n");
+    simTicks(200);
+
+    uint32_t status = flushAndGetUSBStatus();
+    EXPECT_TRUE(status & 0x00000800U);
+    EXPECT_TRUE(status & BS_OVER_CURRENT_Msk);
+    EXPECT_EQ(*getTimerCCR(0), 999);
+    EXPECT_EQ(*getTimerCCR(5), 0);
 }
 
 TEST_F(DCBoard, portUptimeChannelsLongOn) {
