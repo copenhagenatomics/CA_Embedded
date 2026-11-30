@@ -95,6 +95,7 @@ void calibrate(int noOfCalibrations, const CACalibration* calibrations, FlashCal
         const CACalibration* c = &calibrations[i];
         bool calOk             = false;  // Is the calibration valid ?
 
+        /* CAL port is 1-indexed. currentLimits[] is 0-indexed. */
         if (c->port >= 1 && c->port <= DC_BOARD_NUM_PORTS) {
             calOk = setCal(&CUR_LIM_DEF, &cal->currentLimits[c->port - 1], c->alpha);
         }
