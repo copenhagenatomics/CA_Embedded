@@ -59,6 +59,7 @@ static void calibration(int noOfCalibrations, const CACalibration* calibrations)
 static void readCalibrationFromRAM();
 static void readCalibrationFromFlash();
 static void writeCalibrationToFlash();
+static void logMode(int port);
 
 static void initPinLayout(pcbVersion ver);
 static void initConnection(ADS1120Device* ads1120, int channel);
@@ -66,7 +67,7 @@ static void initSpiDevices(SPI_HandleTypeDef* hspi);
 static void monitorBoardStatus();
 static void getPeripheralTemperatures();
 static void getInternalTemperature();
-static float portTemperature(int port, float millivolt, float internalTemp);
+static float portTemperature(int port, float internalTemp);
 static void printValues();
 
 /***************************************************************************************************
@@ -83,7 +84,7 @@ static CAProtocolCtx caProto = {.undefined                = HALundefined,
                                 .readCalibrationFromRAM   = readCalibrationFromRAM,
                                 .readCalibrationFromFlash = readCalibrationFromFlash,
                                 .writeCalibrationToFlash  = writeCalibrationToFlash,
-                                .logging                  = NULL,
+                                .logging                  = logMode,
                                 .otpRead                  = CAotpRead,
                                 .uptime                   = printUptime};
 
@@ -95,7 +96,11 @@ static gpio_t drdy[NO_SPI_DEVICES];
 // Calibration
 static FlashCalibration_t cal;
 
+// 0 - Temperature displayed (default) | 1 - Voltage displayed
+static uint32_t loggingMode = 0;
+
 // Temperature readings
+static float voltages[NO_PORTS];      // [mV] - Voltage of each port
 static float temperatures[NO_PORTS];  // [degC] - Temperature of each port
 static float internalTemp = 0.0f;     // [degC] - Board internal temperature
 
@@ -166,9 +171,15 @@ static void printStatusDef() {
 static void printOutputDef() {
     int len = 0;
 
-    for (int i = 1; i <= NO_SPI_DEVICES; i++) {
-        CA_SNPRINTF(buf, len, "Temperature p%d,degC\r\n", 2 * i - 1);
-        CA_SNPRINTF(buf, len, "Temperature p%d,degC\r\n", 2 * i);
+    if (loggingMode) {
+        for (int i = 1; i <= NO_PORTS; i++) {
+            CA_SNPRINTF(buf, len, "Voltage p%d,mV\r\n", i);
+        }
+    }
+    else {
+        for (int i = 1; i <= NO_PORTS; i++) {
+            CA_SNPRINTF(buf, len, "Temperature p%d,degC\r\n", i);
+        }
     }
     CA_SNPRINTF(buf, len, "Internal Temperature,degC\r\n");
 
@@ -208,6 +219,15 @@ static void writeCalibrationToFlash() {
     writeCalToFlash(&cal, sizeof(cal));
 }
 
+/*!
+ * @brief   Switch between the different LOG modes
+ * @param   port LOG mode
+ */
+static void logMode(int port) {
+    if (port >= 0 && port <= 1) {
+        loggingMode = port;
+    }
+}
 /*!
  * @brief Initializes pin layout
  * @param ver Board version
@@ -303,26 +323,25 @@ static void monitorBoardStatus() {
 /*!
  * @brief Converts the voltage measured on a port into a temperature, according to its calibration
  * @param port Index of the port
- * @param volt Voltage at the input of the ADS1120 [V], NAN if nothing is connected
  * @param adcTemp Temperature of the ADS1120, used as cold-junction temperature [degC]
  * @return Temperature [degC], or TEMPERATURE_ERROR if it cannot be computed
  */
-static float portTemperature(int port, float volt, float adcTemp) {
-    if (isnan(volt)) {
+static float portTemperature(int port, float adcTemp) {
+    if (isnan(voltages[port])) {
         return TEMPERATURE_ERROR;
     }
 
     // Thermocouple
     if (subtype == 0) {
-        return voltToDeg(1e3f * volt, cal.port[port].type, adcTemp);
+        return voltToDeg(voltages[port], cal.port[port].type, adcTemp);
     }
 
     // RTD in a bias network. The resistance includes the leads, which are compensated
-    if (volt >= RTD_SUPPLY_VOLTAGE) {
+    if (voltages[port] >= RTD_SUPPLY_VOLTAGE) {
         return TEMPERATURE_ERROR;
     }
 
-    float ohm = 2.0f * biasRes * volt / (RTD_SUPPLY_VOLTAGE - volt);
+    float ohm = 2.0f * biasRes * voltages[port] / (RTD_SUPPLY_VOLTAGE - voltages[port]);
     return resToDeg(ohm, cal.port[port].type, cal.port[port].leadRes);
 }
 
@@ -348,8 +367,10 @@ static void getPeripheralTemperatures() {
         }
 
         float chipTemp          = (float)ads1120[i].data.internalTemp;
-        temperatures[i * 2]     = portTemperature(i * 2, ads1120[i].data.chA, chipTemp);
-        temperatures[i * 2 + 1] = portTemperature(i * 2 + 1, ads1120[i].data.chB, chipTemp);
+        voltages[i * 2]         = 1e3f * (float)ads1120[i].data.chA;
+        voltages[i * 2 + 1]     = 1e3f * (float)ads1120[i].data.chB;
+        temperatures[i * 2]     = portTemperature(i * 2, chipTemp);
+        temperatures[i * 2 + 1] = portTemperature(i * 2 + 1, chipTemp);
     }
 }
 
@@ -388,8 +409,15 @@ static void printValues() {
 
     int len = 0;
 
-    for (int i = 0; i < NO_PORTS; i++) {
-        CA_SNPRINTF(buf, len, "%.2f, ", temperatures[i]);
+    if (loggingMode) {
+        for (int i = 0; i < NO_PORTS; i++) {
+            CA_SNPRINTF(buf, len, "%.2f, ", voltages[i]);
+        }
+    }
+    else {
+        for (int i = 0; i < NO_PORTS; i++) {
+            CA_SNPRINTF(buf, len, "%.2f, ", temperatures[i]);
+        }
     }
     CA_SNPRINTF(buf, len, "%.2f, 0x%08" PRIx32 "\r\n", internalTemp, bsGetStatus());
 

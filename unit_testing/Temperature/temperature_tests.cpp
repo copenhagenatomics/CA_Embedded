@@ -220,7 +220,3 @@ TEST_F(TemperatureBoardTest, calibrationLinearTypeK) {
     writeBoardMessage("CAL r\n");
     EXPECT_FLUSH_USB(ElementsAre(HasSubstr(CAL_DEFAULT_TC.c_str())));
 }
-
-/***************************************************************************************************
-** MEASUREMENT TESTS
-***************************************************************************************************/
