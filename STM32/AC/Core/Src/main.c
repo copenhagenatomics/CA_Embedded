@@ -100,12 +100,8 @@ int main(void)
   MX_IWDG_Init();
   MX_CRC_Init();
   /* USER CODE BEGIN 2 */
-  // Initialization of timers takes time which will force a wwdg reset,
-  // hence disable timers momentarily during setup.
-  __HAL_RCC_WWDG_CLK_DISABLE();
   ACBoardInit(&hadc1, &hcrc, bootMsg);
   HAL_TIM_Base_Start_IT(&htim2);
-  __HAL_RCC_WWDG_CLK_ENABLE();
   /* USER CODE END 2 */
 
   /* Infinite loop */

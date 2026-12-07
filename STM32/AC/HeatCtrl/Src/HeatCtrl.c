@@ -1,5 +1,7 @@
-#include <time32.h>
+#include <stdint.h>
+
 #include "HeatCtrl.h"
+#include "time32.h"
 
 /***************************************************************************************************
 ** DEFINES

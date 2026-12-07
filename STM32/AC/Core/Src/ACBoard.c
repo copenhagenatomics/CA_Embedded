@@ -19,8 +19,8 @@
 #include "HeatCtrl.h"
 #include "StmGpio.h"
 #include "USBprint.h"
+#include "calibration.h"
 #include "faultHandlers.h"
-#include "flashHandler.h"
 #include "githash.h"
 #include "main.h"
 #include "pcbversion.h"
@@ -40,9 +40,6 @@
 #define MAX_ON_TIME_REQUEST 10  // seconds
 
 #define USB_COMMS_TIMEOUT_MS 5000
-
-/* According to the fuse document, 12 A can be held for > 10000 s */
-#define EFUSE_DEFAULT_CURRENT_RMS_LIMIT_A 12.0f
 
 /* Custom uptime channel indices (after the NUM_DEFAULT_CHANNELS defaults) */
 #define AC_NUM_CUSTOM_UPTIME_CHANNELS (AC_BOARD_NUM_PORTS * 2)
@@ -65,26 +62,31 @@ typedef struct ActuationInfo {
 ** PRIVATE FUNCTION DECLARATIONS
 ***************************************************************************************************/
 
-static void CAallOn(bool isOn, int duration);
-static void CAportState(int port, bool state, int percent, int duration);
-static void ACInputHandler(const char* input);
-static void ACUptimeHandler(const char* input);
-static void printAcStatus();
-static void updateBoardStatus();
-static void printAcHeader();
-static void printAcStatusDef();
-static void computeHeatSinkTemperatures(int16_t* pData);
-static void printCurrentArray(int16_t* pData, int noOfChannels, int noOfSamples);
-static void GpioInit();
-static double ADCtoCurrent(double adc_val);
-static double ADCtoTemperature(double adc_val);
-static void actuatePins(ActuationInfo actuationInfo);
-static void heatSinkLoop();
-static void ACcalibration(int noOfCalibrations, const CACalibration* calibrations);
-static void ACcalibrationRW(bool write);
-static void efuseLoop(const double* currents);
-static void clearOvercurrentFields(int field);
+static void printUptime(const char* input);
+static void printHeader();
+static void printStatus();
+static void printStatusDef();
+static void printOutputDef();
+static void userInput(const char* input);
+
+static void calibration(int noOfCalibrations, const CACalibration* calibrations);
+static void readCalibrationFromRAM();
+static void readCalibrationFromFlash();
+
+static void efuseLoop();
 static void updatePortUptime();
+static void GpioInit();
+static float ADCtoCurrent(float adc_val);
+static float ADCtoTemperature(float adc_val);
+static void adcToFloat(int16_t* pData);
+static void printCurrentArray(int16_t* pData, int noOfChannels, int noOfSamples);
+static void actuatePins(ActuationInfo actuationInfo);
+static void CAallOn(bool isOn, int duration);
+static void clearOvercurrentFields(int field);
+static void CAportState(int port, bool state, int percent, int duration);
+static void heatSinkLoop();
+static void mainsMeasurementLoop();
+static void updateBoardStatus();
 
 /***************************************************************************************************
 ** PRIVATE OBJECTS
@@ -97,110 +99,185 @@ static struct {
 } heaterPorts[AC_BOARD_NUM_PORTS];
 static StmGpio fanCtrl;
 static StmGpio powerStatus;
-static double heatSinkTemperatures[NUM_TEMP_CHANNELS] = {0};
-static double heatSinkMaxTemp                         = 0;
-static float isMainsConnected                         = 0;
-static bool isFanForceOn                              = false;
-static float* efuseCurrentLimits                      = NULL;
+
+// Physical values from ADC readings
+static float heatSinkTemperatures[NUM_TEMP_CHANNELS];  // [degC] - Temperatures of each channel
+static float currents[NUM_CURRENT_CHANNELS];           // [Arms] - RMS current of each channel
+
+static float heatSinkMaxTemp  = 0;  // [degC] - Max temperature accross all channels
+static float isMainsConnected = 0;
+static bool isFanForceOn      = false;
 
 /* Per-port uptime tracking */
 static const char* acUptimeChannelDesc[AC_NUM_CUSTOM_UPTIME_CHANNELS] = {
-    "Port 1 full on minutes", "Port 1 PWM on minutes",
-    "Port 2 full on minutes", "Port 2 PWM on minutes",
-    "Port 3 full on minutes", "Port 3 PWM on minutes",
+    "Port 1 full on minutes", "Port 1 PWM on minutes",  "Port 2 full on minutes",
+    "Port 2 PWM on minutes",  "Port 3 full on minutes", "Port 3 PWM on minutes",
     "Port 4 full on minutes", "Port 4 PWM on minutes",
 };
 static uint32_t portFullOnCounter[AC_BOARD_NUM_PORTS] = {0};
 static uint32_t portPwmOnCounter[AC_BOARD_NUM_PORTS]  = {0};
 static uint32_t last_uptime_check                     = 0;
 
-static ACDCProtocolCtx acProto = {.allOn = CAallOn, .portState = CAportState};
+// Calibration and fault info
+static FlashCalibration_t cal;
 
-static CAProtocolCtx caProto = {.undefined        = ACInputHandler,
-                                .printHeader      = printAcHeader,
-                                .printStatus      = printAcStatus,
-                                .printStatusDef   = printAcStatusDef,
-                                .jumpToBootLoader = HALJumpToBootloader,
-                                .calibration      = ACcalibration,
-                                .calibrationRW    = ACcalibrationRW,
-                                .logging          = NULL,
-                                .otpRead          = CAotpRead,
-                                .uptime           = ACUptimeHandler};
+// Array for all ADC readings, filled by DMA
+static int16_t ADCBuffer[ADC_CHANNELS * ADC_CHANNEL_BUF_SIZE * 2];
+
+// Print buffer shared
+static char buff[600];
+
+// Library protocols
+static ACDCProtocolCtx acProto = {.allOn = CAallOn, .portState = CAportState};
+static CAProtocolCtx caProto   = {.undefined                = userInput,
+                                  .printHeader              = printHeader,
+                                  .printStatus              = printStatus,
+                                  .printStatusDef           = printStatusDef,
+                                  .printOutputDef           = printOutputDef,
+                                  .jumpToBootLoader         = HALJumpToBootloader,
+                                  .calibration              = calibration,
+                                  .readCalibrationFromRAM   = readCalibrationFromRAM,
+                                  .readCalibrationFromFlash = readCalibrationFromFlash,
+                                  .writeCalibrationToFlash  = writeCalibrationToFlash,
+                                  .logging                  = NULL,
+                                  .otpRead                  = CAotpRead,
+                                  .uptime                   = printUptime};
 
 /***************************************************************************************************
 ** PRIVATE FUNCTIONS
 ***************************************************************************************************/
 
 /*!
-** @brief Updates calibration memory with per-channel e-fuse current limits.
-**        Command format: "CAL p<N>,<limit_amps>,0,0"
+** @brief Handles the "uptime" command
 */
-static void ACcalibration(int noOfCalibrations, const CACalibration* calibrations) {
-    for (int i = 0; i < noOfCalibrations; i++) {
-        int port = calibrations[i].port;
-        if (port >= 1 && port <= AC_BOARD_NUM_PORTS && calibrations[i].alpha > 0) {
-            efuseCurrentLimits[port - 1] = (float)calibrations[i].alpha;
-        }
-        else {
-            USBnprintf("Invalid calibration input: %d,%.2f,0,0\r\n", port, calibrations[i].alpha);
-        }
+static void printUptime(const char* input) {
+    uptime_inputHandler(input, printHeader);
+}
+
+/*!
+** @brief Definition of what is printed when the 'Serial' command is received
+*/
+static void printHeader() {
+    CAPrintHeader();
+    readCalibrationFromRAM();
+}
+
+/*!
+** @brief Definition of status information when the 'Status' command is received
+*/
+static void printStatus() {
+    int len = 0;
+
+    CA_SNPRINTF(buff, len, "Fan     On: %d\r\n", (bool)bsGetField(AC_FAN_STATUS_Msk));
+    for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
+        CA_SNPRINTF(buff, len, "Port %d: On: %d, PWM percent: %d\r\n", i,
+                    (bool)bsGetField(AC_PORT_x_STATUS_Msk(i)), getPWMPinPercent(i));
+    }
+
+    CA_SNPRINTF(buff, len, "Power   On: %d\r\n", !bsGetField(AC_POWER_ERROR_Msk));
+
+    writeUSB(buff, len);
+}
+
+/*!
+ * @brief Definition of status definition information when the 'StatusDef' command is received
+ */
+static void printStatusDef() {
+    int len = 0;
+
+    CA_SNPRINTF(buff, len, "0x%08" PRIx32 ",Mains not-connected error\r\n",
+                (uint32_t)AC_POWER_ERROR_Msk);
+
+    for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
+        CA_SNPRINTF(buff, len, "0x%08" PRIx32 ",Port %d switching state\r\n",
+                    (uint32_t)AC_PORT_x_STATUS_Msk(i), i + 1);
+    }
+    CA_SNPRINTF(buff, len, "0x%08" PRIx32 ",Fan state\r\n", (uint32_t)AC_FAN_STATUS_Msk);
+    for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
+        CA_SNPRINTF(buff, len, "0x%08" PRIx32 ",Port %d e-fuse overcurrent error\r\n",
+                    (uint32_t)AC_EFUSE_OVERCURRENT_Msk(i), i + 1);
+    }
+
+    writeUSB(buff, len);
+}
+
+/*!
+ * @brief Definition of output printed when the 'OutputDef' command is received
+ */
+static void printOutputDef() {
+    int len = 0;
+
+    for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
+        CA_SNPRINTF(buff, len, "Current port %d,Arms\r\n", i + 1);
+    }
+    for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
+        CA_SNPRINTF(buff, len, "Temperature port %d,degC\r\n", i + 1);
+    }
+
+    writeUSB(buff, len);
+}
+
+/*!
+** @brief Command handler
+*/
+static void userInput(const char* input) {
+    if (strncmp(input, "fan on", 6) == 0) {
+        isFanForceOn = true;
+        stmSetGpio(fanCtrl, true);
+    }
+    else if (strncmp(input, "fan off", 7) == 0) {
+        isFanForceOn = false;
+        stmSetGpio(fanCtrl, false);
+    }
+    else {
+        ACDCInputHandler(&acProto, input);
     }
 }
 
 /*!
-** @brief Reads or writes e-fuse current limits to/from flash.
-*/
-static void ACcalibrationRW(bool write) {
-    if (write) {
-        fhSaveDeposit();
-    }
-    else {
-        char buf[300];
-        int len = 0;
+ * @brief Applies the calibration sent by the user
+ * @param noOfCalibrations Number of calibrations
+ * @param calibrations Pointer to the calibration structure
+ */
+static void calibration(int noOfCalibrations, const CACalibration* calibrations) {
+    calibrate(noOfCalibrations, calibrations, &cal);
+}
 
-        CA_SNPRINTF(buf, len, "Calibration: CAL");
-        for (int ch = 0; ch < AC_BOARD_NUM_PORTS; ch++) {
-            CA_SNPRINTF(buf, len, " %d,%.2f,0,0", ch + 1, efuseCurrentLimits[ch]);
-        }
-        CA_SNPRINTF(buf, len, "\r\n");
-        writeUSB(buf, len);
-    }
+/*!
+ * @brief Prints the calibration stored in RAM
+ * @note  Used when "Serial" or "CAL r" is received
+ */
+static void readCalibrationFromRAM() {
+    printCal(&cal);
+}
+
+/*!
+ * @brief Prints the calibration stored in flash
+ * @note  Used when "CAL m" is received
+ */
+static void readCalibrationFromFlash() {
+    readCalFromFlash();
 }
 
 /*!
 ** @brief Checks per-channel RMS current and trips the e-fuse if exceeded.
 */
-static void efuseLoop(const double* currents) {
+static void efuseLoop() {
     for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
-        if (currents[i] > efuseCurrentLimits[i]) {
+        if (currents[i] > cal.currentLimits[i]) {
             turnOffPin(i);
-            bsSetError(AC_EFUSE_OVERCURRENT_Msk(i + 1));
+            bsSetError(AC_EFUSE_OVERCURRENT_Msk(i));
             bsSetError(BS_OVER_CURRENT_Msk);
         }
     }
 }
 
 /*!
-** @brief Printout of the general board info, e.g. serial number, sw version, etc...
-*/
-static void printAcHeader() {
-    CAPrintHeader();
-    ACcalibrationRW(false);
-}
-
-/*!
-** @brief Handles the "uptime" command
-*/
-static void ACUptimeHandler(const char* input) {
-    uptime_inputHandler(input, printAcHeader);
-}
-
-/*!
 ** @brief Increments per-port uptime counters based on the current PWM state.
 */
 static void updatePortUptime() {
-    uint32_t now  = HAL_GetTick();
-    uint32_t diff = now - last_uptime_check;
+    uint32_t now      = HAL_GetTick();
+    uint32_t diff     = now - last_uptime_check;
     last_uptime_check = now;
 
     for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
@@ -224,57 +301,8 @@ static void updatePortUptime() {
 }
 
 /*!
-** @brief Verbose print of the AC board status
-*/
-static void printAcStatus() {
-    static char buf[600] = {0};
-    int len              = 0;
-
-    CA_SNPRINTF(buf, len, "Fan     On: %d\r\n", stmGetGpio(fanCtrl));
-    for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
-        CA_SNPRINTF(buf, len, "Port %d: On: %d, PWM percent: %d\r\n", i,
-                    stmGetGpio(heaterPorts[i].heater), getPWMPinPercent(i));
-    }
-
-    CA_SNPRINTF(buf, len, "Power   On: %d\r\n", (int)round(isMainsConnected));
-
-    writeUSB(buf, len);
-}
-
-/*!
- * @brief Definition of status definition information when the 'StatusDef' command is received
+ * @brief GPIO initialization
  */
-static void printAcStatusDef() {
-    static char buf[600] = {0};
-    int len              = 0;
-    CA_SNPRINTF(buf, len, "0x%08lx,Mains not-connected error\r\n", AC_POWER_ERROR_Msk);
-    CA_SNPRINTF(buf, len, "0x%08lx,Port 4 switching state\r\n", AC_BOARD_PORT_x_STATUS_Msk(4));
-    CA_SNPRINTF(buf, len, "0x%08lx,Port 3 switching state\r\n", AC_BOARD_PORT_x_STATUS_Msk(3));
-    CA_SNPRINTF(buf, len, "0x%08lx,Port 2 switching state\r\n", AC_BOARD_PORT_x_STATUS_Msk(2));
-    CA_SNPRINTF(buf, len, "0x%08lx,Port 1 switching state\r\n", AC_BOARD_PORT_x_STATUS_Msk(1));
-    CA_SNPRINTF(buf, len, "0x%08lx,Fan state\r\n", AC_BOARD_PORT_x_STATUS_Msk(0));
-    for (int i = 1; i <= AC_BOARD_NUM_PORTS; i++) {
-        CA_SNPRINTF(buf, len, "0x%08lx,Port %d e-fuse overcurrent error\r\n",
-                    AC_EFUSE_OVERCURRENT_Msk(i), i);
-    }
-
-    writeUSB(buf, len);
-}
-
-static void ACInputHandler(const char* input) {
-    if (strncmp(input, "fan on", 6) == 0) {
-        isFanForceOn = true;
-        stmSetGpio(fanCtrl, true);
-    }
-    else if (strncmp(input, "fan off", 7) == 0) {
-        isFanForceOn = false;
-        stmSetGpio(fanCtrl, false);
-    }
-    else {
-        ACDCInputHandler(&acProto, input);
-    }
-}
-
 static void GpioInit() {
     const int noPorts                    = AC_BOARD_NUM_PORTS;
     static GPIO_TypeDef* const pinsBlk[] = {ctrl1_GPIO_Port, ctrl2_GPIO_Port, ctrl3_GPIO_Port,
@@ -290,7 +318,12 @@ static void GpioInit() {
     stmGpioInit(&powerStatus, powerStatus_GPIO_Port, powerStatus_Pin, STM_GPIO_INPUT);
 }
 
-static double ADCtoCurrent(double adc_val) {
+/*!
+ * @brief Converts ADC to current
+ * @param adc_val RMS ADC value
+ * @return Current in Arms
+ */
+static float ADCtoCurrent(float adc_val) {
     // TODO: change method for calibration?
     static float current_scalar = 0.013138;
     static float current_bias   = -0.01;  //-0.058;
@@ -298,50 +331,38 @@ static double ADCtoCurrent(double adc_val) {
     return current_scalar * adc_val + current_bias;
 }
 
-static double ADCtoTemperature(double adc_val) {
+/*!
+ * @brief Converts ADC to temperature
+ * @param adc_val ADC value
+ * @return Temperature in degC
+ */
+static float ADCtoTemperature(float adc_val) {
     static const float TEMP_SCALAR = 0.0806;
     static const float TEMP_BIAS   = -50.0;
 
     return TEMP_SCALAR * adc_val + TEMP_BIAS;
 }
 
-static void computeHeatSinkTemperatures(int16_t* pData) {
-    double maxTemp = DBL_MIN;
+/*!
+ * @brief Converts ADC values into floats
+ * @param pData Half buffer ready to be used
+ */
+static void adcToFloat(int16_t* pData) {
+    // Make calibration static since this should be done only once.
+    static bool isCalibrationDone = false;
+    static int16_t current_calibration[ADC_CHANNELS];
+
+    // Temperature calculation
+    float maxTemp = FLT_MIN;
     for (int i = 0; i < NUM_TEMP_CHANNELS; i++) {
-        heatSinkTemperatures[i] = ADCtoTemperature(ADCMean(pData, i + NUM_CURRENT_CHANNELS));
+        heatSinkTemperatures[i] = ADCtoTemperature((float)ADCMean(pData, i + NUM_CURRENT_CHANNELS));
         if (heatSinkTemperatures[i] > maxTemp) {
             maxTemp = heatSinkTemperatures[i];
         }
     }
     heatSinkMaxTemp = maxTemp;
-}
 
-static void printCurrentArray(int16_t* pData, int noOfChannels, int noOfSamples) {
-    // Make calibration static since this should be done only once.
-    static bool isCalibrationDone = false;
-    static int16_t current_calibration[ADC_CHANNELS];
-    static uint32_t port_close_time = 0;
-
-    /* If the USB port is not open, no messages should be printed. Also if the USB port has been
-    ** closed for more than a timeout, everything should be turned off as a safety measure */
-    if (!isUsbPortOpen()) {
-        if (port_close_time == 0) {
-            port_close_time = HAL_GetTick();
-        }
-        else if ((HAL_GetTick() - port_close_time) >= USB_COMMS_TIMEOUT_MS) {
-            allOff();
-        }
-        computeHeatSinkTemperatures(pData);
-        return;
-    }
-    port_close_time = 0;
-
-    /* If the version is incorrect, there is no point printing data or doing maths */
-    if (bsGetStatus() & BS_VERSION_ERROR_Msk) {
-        USBnprintf("0x%08" PRIx32 "\r\n", bsGetStatus());
-        return;
-    }
-
+    // Current offset compensation
     if (!isCalibrationDone) {
         for (int i = 0; i < NUM_CURRENT_CHANNELS; i++) {
             // finding the average of each channel array to subtract from the readings
@@ -355,22 +376,65 @@ static void printCurrentArray(int16_t* pData, int noOfChannels, int noOfSamples)
         ADCSetOffset(pData, current_calibration[i], i);
     }
 
-    computeHeatSinkTemperatures(pData);
-
-    double currents[NUM_CURRENT_CHANNELS];
+    // RMS current computation
     for (int i = 0; i < NUM_CURRENT_CHANNELS; i++) {
-        currents[i] = ADCtoCurrent(ADCrms(pData, i));
+        currents[i] = ADCtoCurrent((float)ADCrms(pData, i));
+    }
+}
+
+/*!
+ * @brief ADC callback called at 10 Hz
+ * @param pData Half buffer ready to be used
+ * @param noOfChannels Number of ADC channels
+ * @param noOfSamples Number of ADC samples per channel
+ */
+static void printCurrentArray(int16_t* pData, int noOfChannels, int noOfSamples) {
+    static uint32_t port_close_time = 0;
+
+    // If the version is incorrect, don't do anything
+    if (bsGetField(BS_VERSION_ERROR_Msk)) {
+        if (isUsbPortOpen()) {
+            USBnprintf("0x%08" PRIx32 "\r\n", bsGetStatus());
+        }
+        return;
     }
 
-    efuseLoop(currents);
+    // Compute the temperatures and currents
+    adcToFloat(pData);
 
-    /* clang-format off */
-    USBnprintf("%.4f, %.4f, %.4f, %.4f, %.2f, %.2f, %.2f, %.2f, 0x%08" PRIx32 "\r\n", 
-               currents[0], currents[1], currents[2], currents[3], 
-               heatSinkTemperatures[0], heatSinkTemperatures[1], 
-               heatSinkTemperatures[2], heatSinkTemperatures[3],
-               bsGetStatus());
-    /* clang-format on */
+    // Fan control
+    heatSinkLoop();
+
+    // Updates e-fuse states
+    efuseLoop();
+
+    // Update status bits
+    updateBoardStatus();
+
+    /* If the USB port is not open, no messages should be printed. Also if the USB port has been
+    ** closed for more than a timeout, everything should be turned off as a safety measure */
+    if (!isUsbPortOpen()) {
+        if (port_close_time == 0) {
+            port_close_time = HAL_GetTick();
+        }
+        else if ((HAL_GetTick() - port_close_time) >= USB_COMMS_TIMEOUT_MS) {
+            allOff();
+        }
+        return;
+    }
+    port_close_time = 0;
+
+    int len = 0;
+
+    for (int i = 0; i < NUM_CURRENT_CHANNELS; i++) {
+        CA_SNPRINTF(buff, len, "%.4f, ", currents[i]);
+    }
+    for (int i = 0; i < NUM_CURRENT_CHANNELS; i++) {
+        CA_SNPRINTF(buff, len, "%.2f, ", heatSinkTemperatures[i]);
+    }
+    CA_SNPRINTF(buff, len, "0x%08" PRIx32 "\r\n", bsGetStatus());
+
+    writeUSB(buff, len);
 }
 
 /*!
@@ -408,12 +472,18 @@ static void actuatePins(ActuationInfo actuationInfo) {
     }
 }
 
+/*!
+ * @brief Callback when the "all on/off" command is received
+ * @param isOn true if "all on" received
+ * @param duration Time to keep the output on in seconds
+ * @return Current in Arms
+ */
 static void CAallOn(bool isOn, int duration) {
     if (isOn) {
         if (duration <= 0) {
-            char buf[20] = {0};
-            snprintf(buf, 20, "all on %d", duration);
-            HALundefined(buf);
+            char buffer[20] = {0};
+            snprintf(buffer, 20, "all on %d", duration);
+            HALundefined(buffer);
         }
         else {
             bsClearField(AC_EFUSE_OVERCURRENT_ALL_Msk);
@@ -439,6 +509,14 @@ static void clearOvercurrentFields(int field) {
     }
 }
 
+/*!
+ * @brief Callback when "pX on Y" is received
+ * @param port Output port 1-indexed
+ * @param state True if the port has to turn on
+ * @param percent Duty cycle
+ * @param duration Time to keep the output on in seconds
+ * @return Current in Arms
+ */
 static void CAportState(int port, bool state, int percent, int duration) {
     // If heat sink has reached the maximum allowed temperature and user
     // tries to heat the system further up then disregard the input command
@@ -447,12 +525,12 @@ static void CAportState(int port, bool state, int percent, int duration) {
     }
 
     if ((duration <= 0) && (percent != 0)) {
-        char buf[20] = {0};
-        snprintf(buf, 20, "p%d on %d", port, duration);
-        HALundefined(buf);
+        char buffer[20] = {0};
+        snprintf(buffer, 20, "p%d on %d", port, duration);
+        HALundefined(buffer);
     }
     else {
-        clearOvercurrentFields(port);
+        clearOvercurrentFields(port - 1);
 
         if (duration > MAX_ON_TIME_REQUEST) {
             duration = MAX_ON_TIME_REQUEST;
@@ -496,33 +574,44 @@ static void heatSinkLoop() {
 }
 
 /*!
+ * @brief Measures mains GPIO
+ */
+static void mainsMeasurementLoop() {
+    static int const FILTER_LEN = 1000;
+
+    /* Heavily averaged signal of the last 1000 samples to smooth out large dips
+    ** The gpio input is not supposed to change value generally so should be fine to use a large
+    ** filter. Note: When power is toggled the status code changes within one print cycle */
+    isMainsConnected += (stmGetGpio(powerStatus) - isMainsConnected) / FILTER_LEN;
+}
+
+/*!
 ** @brief Updates the global error/status object.
 **
 ** Adds the port and fan status bits into the error field, and clears the error bit if there are no
 ** more errors.
 */
 static void updateBoardStatus() {
-    static int const FILTER_LEN = 1000;
+    bsUpdateField(AC_FAN_STATUS_Msk, stmGetGpio(fanCtrl));
 
-    bsUpdateField(AC_BOARD_PORT_x_STATUS_Msk(0), stmGetGpio(fanCtrl));
     for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
-        bsUpdateField(AC_BOARD_PORT_x_STATUS_Msk(i + 1), stmGetGpio(heaterPorts[i].heater));
+        bsUpdateField(AC_PORT_x_STATUS_Msk(i), stmGetGpio(heaterPorts[i].heater));
     }
 
-    /* Heavily averaged signal of the last 1000 samples to smooth out large dips
-    ** The gpio input is not supposed to change value generally so should be fine to use a large
-    ** filter. Note: When power is toggled the status code changes within one print cycle */
-    isMainsConnected += (stmGetGpio(powerStatus) - isMainsConnected) / FILTER_LEN;
-    (isMainsConnected >= 0.5) ? bsClearField(AC_POWER_ERROR_Msk) : bsSetError(AC_POWER_ERROR_Msk);
-
-    /* Clear the error mask if there are no error bits set any more. This logic could be done when
-    ** the (other) error bits are cleared, but doing here means it only needs to be done once */
-    bsClearError(AC_BOARD_No_Error_Msk);
+    bsUpdateError(AC_POWER_ERROR_Msk, isMainsConnected < 0.5f, AC_BOARD_No_Error_Msk);
 }
 
 /***************************************************************************************************
 ** PUBLIC FUNCTIONS
 ***************************************************************************************************/
+
+/*!
+ * @brief Write the calibration stored in RAM into flash
+ * @note  Used when "CAL w" is received
+ */
+void writeCalibrationToFlash() {
+    writeCalToFlash(&cal, sizeof(cal));
+}
 
 /*!
 ** @brief Setup function called at startup
@@ -532,32 +621,28 @@ static void updateBoardStatus() {
 ** link
 */
 void ACBoardInit(ADC_HandleTypeDef* hadc, CRC_HandleTypeDef* hcrc, const char* bootMsg) {
-    // Pin out has changed from PCB V6.4 - older versions need other software.
-    boardSetup(AC_Board, (pcbVersion){BREAKING_MAJOR, BREAKING_MINOR}, AC_BOARD_No_Error_Msk);
-
-    // Always allow for DFU also if programmed on non-matching board or PCB version.
+    // CA protocol
     initCAProtocol(&caProto, usbRx);
 
-    // array for all ADC readings, filled by DMA.
-    static int16_t ADCBuffer[ADC_CHANNELS * ADC_CHANNEL_BUF_SIZE * 2];
-
+    // ADC
     ADCMonitorInit(hadc, ADCBuffer, sizeof(ADCBuffer) / sizeof(int16_t));
+
+    // Board type and version check
+    if (boardSetup(AC_Board, (pcbVersion){BREAKING_MAJOR, BREAKING_MINOR}, AC_BOARD_No_Error_Msk) !=
+        0) {
+        return;
+    }
+
+    // GPIO
     GpioInit();
 
+    // Calibration and fault
+    calibrationInit(hcrc, &cal, sizeof(cal));
+    setLocalFaultInfo(&cal.fault_info);
+
+    // Uptime
     uptime_init(hcrc, AC_NUM_CUSTOM_UPTIME_CHANNELS, acUptimeChannelDesc, bootMsg, GIT_VERSION);
     last_uptime_check = HAL_GetTick();
-
-    /* Setup flash handling */
-    fhLoadDeposit(hcrc);
-    setLocalFaultInfo(fhGetFaultInfo());
-
-    /* Initialise e-fuse current limits; use default for any channel not yet written to flash */
-    efuseCurrentLimits = fhGetCurrentLimits();
-    for (int i = 0; i < AC_BOARD_NUM_PORTS; i++) {
-        if (!isfinite(efuseCurrentLimits[i]) || efuseCurrentLimits[i] <= 0) {
-            efuseCurrentLimits[i] = EFUSE_DEFAULT_CURRENT_RMS_LIMIT_A;
-        }
-    }
 }
 
 /*!
@@ -570,18 +655,29 @@ void ACBoardInit(ADC_HandleTypeDef* hadc, CRC_HandleTypeDef* hcrc, const char* b
 **   input
 */
 void ACBoardLoop(const char* bootMsg) {
-    if (CAhandleUserInputs(&caProto, bootMsg)) {
-        /* If a serious fault that required a reset occurs, print the stack trace immediately upon
-        ** boot */
+    // Always allow communication
+    bool firstWriteHappened = CAhandleUserInputs(&caProto, bootMsg);
+
+    // ADC handling
+    ADCMonitorLoop(printCurrentArray);
+
+    // Don't continue in case of version error
+    if (bsGetField(BS_VERSION_ERROR_Msk)) {
+        return;
+    }
+
+    // If a serious fault that required a reset occurs, print the stack trace immediately upon boot
+    if (firstWriteHappened) {
         if (printFaultInfo()) {
             clearFaultInfo();
-            fhSaveDeposit();
+            writeCalibrationToFlash();
         }
-    };
-    updateBoardStatus();
-    ADCMonitorLoop(printCurrentArray);
-    heatSinkLoop();
+    }
 
+    // Mains measurement
+    mainsMeasurementLoop();
+
+    // Uptime
     uptime_update();
     updatePortUptime();
 

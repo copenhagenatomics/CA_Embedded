@@ -63,19 +63,19 @@ include(GoogleTest)
 
 # AC tests
 add_executable(heatCtrl_tests
-    heatCtrl_tests.cpp 
-    ${LIB}/Util/Src/time32.c 
-    ${UT_FAKES}/fake_stm32xxxx_hal.cpp 
-    ${UT_FAKES}/fake_StmGpio.cpp 
+    heatCtrl_tests.cpp
+    ${UT_FAKES}/fake_stm32xxxx_hal.cpp
+    ${UT_FAKES}/fake_StmGpio.cpp
     ${UT_FAKES}/fake_USBprint.cpp)
 
-target_include_directories(heatCtrl_tests PRIVATE 
-    ${INC_LIB} 
-    ${UT_FAKES} 
-    ${LIB}/Util/Inc 
-    ${SRC}/AC/Core/Inc 
-    ${SRC}/AC/HeatCtrl/Inc 
-    ${SRC}/AC/HeatCtrl/Src 
+target_include_directories(heatCtrl_tests PRIVATE
+    ${INC_LIB}
+    ${UT_FAKES}
+    ${LIB}/Util/Inc
+    ${LIB}/Util/Src
+    ${SRC}/AC/Core/Inc
+    ${SRC}/AC/HeatCtrl/Inc
+    ${SRC}/AC/HeatCtrl/Src
     ${DRIV}/Inc
     ${DRIV}/../CMSIS/Device/ST/STM32F4xx/Include)
 
@@ -88,9 +88,7 @@ add_executable(AC_tests
     AC_tests.cpp
     ${UT_STUBS}/stub_jumpToBootloader.cpp
     ${LIB}/Util/Src/systeminfo.c
-    ${LIB}/Crc/Src/crc.c
     ${UT_FAKES}/fake_USBprint.cpp
-    ${LIB}/Util/Src/time32.c
     ${UT_FAKES}/fake_stm32xxxx_hal.cpp
     ${UT_FAKES}/fake_StmGpio.cpp
     ${UT_FAKES}/fake_HAL_otp.cpp
@@ -99,16 +97,17 @@ add_executable(AC_tests
 
 target_include_directories(AC_tests PRIVATE
     .
-    ${UT_FAKES} 
-    ${UT_STUBS} 
-    ${SRC}/AC/Core/Src 
-    ${SRC}/AC/Core/Inc 
-    ${SRC}/AC/HeatCtrl/Inc 
-    ${SRC}/AC/HeatCtrl/Src 
-    ${LIB}/ADCMonitor/Src 
-    ${LIB}/Util/Src 
-    ${INC_LIB} 
-    ${DRIV}/Inc 
+    ${UT_FAKES}
+    ${UT_STUBS}
+    ${SRC}/AC/Core/Src
+    ${SRC}/AC/Core/Inc
+    ${SRC}/AC/HeatCtrl/Inc
+    ${SRC}/AC/HeatCtrl/Src
+    ${LIB}/ADCMonitor/Src
+    ${LIB}/Crc/Src
+    ${LIB}/Util/Src
+    ${INC_LIB}
+    ${DRIV}/Inc
     ${DRIV}/../CMSIS/Device/ST/STM32F4xx/Include
     ${UT_LIB}/Util)
 
