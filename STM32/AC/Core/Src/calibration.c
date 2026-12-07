@@ -163,6 +163,15 @@ void readCalFromFlash() {
  * @param size Calibration size
  */
 void writeCalToFlash(FlashCalibration_t* cal, uint32_t size) {
+    // Skip the write if the calibration in flash is valid and identical
+    FlashCalibration_t oldCal;
+    if ((size == sizeof(oldCal)) &&
+        (readFromFlashCRC(hcrc_, (uint32_t)FLASH_ADDR_CAL, (uint8_t*)&oldCal, size) == 0) &&
+        (memcmp(&oldCal, cal, size) == 0)) {
+        USBnprintf("CAL w success\r\n");
+        return;
+    }
+
     int ret = writeToFlashCRC(hcrc_, (uint32_t)FLASH_ADDR_CAL, (uint8_t*)cal, size);
     USBnprintf("CAL w %s\r\n", (ret == 0) ? "success" : "failed");
 }
