@@ -178,8 +178,9 @@ static void printHeader() {
 static void printStatus() {
     int len = 0;
 
+    /* User-facing port number is 1-indexed */
     for (int i = 0; i < DC_BOARD_NUM_PORTS; i++) {
-        CA_SNPRINTF(buff, len, "Port %d: On: %" PRIu32 ", PWM percent: %" PRIu32 "\r\n", i,
+        CA_SNPRINTF(buff, len, "Port %d: On: %" PRIu32 ", PWM percent: %" PRIu32 "\r\n", i + 1,
                     port_state[i], *getTimerCCR(i));
     }
 
@@ -260,6 +261,7 @@ static void writeCalibrationToFlash() {
 /*!
 ** @brief Clears the overcurrent fields for a specific port and clears the generic overcurrent
 **        error if no ports are currently in overcurrent anymore.
+** @param port 0-indexed port (0..5)
 */
 static void clearOvercurrentFields(int port) {
     bsClearField(DC_EFUSE_OVERCURRENT_Msk(port));
@@ -276,7 +278,7 @@ static void efuseLoop(const double* currents) {
         if (currents[i] > cal.currentLimits[i]) {
             turnOffPin(i);
             port_state[i] &= ~PORT_STATE_ON_BTN;
-            bsSetError(DC_EFUSE_OVERCURRENT_Msk(i + 1));
+            bsSetError(DC_EFUSE_OVERCURRENT_Msk(i));
             bsSetError(BS_OVER_CURRENT_Msk);
             setBoardCurrent(currents[i]);
         }
@@ -433,7 +435,7 @@ static void turnOffPin(int pinNumber) {
 }
 
 typedef struct ActuationInfo {
-    int pin;  // pins 0-5 are interpreted as single ports
+    int pin;  // 0-indexed port (0..5)
     int percent;
     int timeOn;  // time on is in seconds - timeOn '-1' is interpreted as indefinitely
 } ActuationInfo;
@@ -475,7 +477,7 @@ static void actuatePins(ActuationInfo actuationInfo) {
 
 static void CAallOn(bool isOn, int duration) {
     if (isOn) {
-        for (int i = 1; i <= DC_BOARD_NUM_PORTS; i++) {
+        for (int i = 0; i < DC_BOARD_NUM_PORTS; i++) {
             clearOvercurrentFields(i);
         }
         allOn(1000 * duration);
@@ -486,7 +488,8 @@ static void CAallOn(bool isOn, int duration) {
 }
 
 static void CAportState(int port, bool state, int percent, int duration) {
-    clearOvercurrentFields(port);
+    /* port is 1-indexed (user command). Convert to 0-indexed. */
+    clearOvercurrentFields(port - 1);
     actuatePins((ActuationInfo){port - 1, percent, 1000 * duration});
 }
 
@@ -510,7 +513,7 @@ static void handleButtonPress() {
         /* Button GPIO are pulled up, so "0" is a positive input (e.g. button is pressed) */
         if (gpio == 0 && prev_gpio[i] == 1) {
             /* Press edge: treat as a new command — clears any active e-fuse error */
-            clearOvercurrentFields(i + 1);
+            clearOvercurrentFields(i);
             port_state[i] |= PORT_STATE_ON_BTN;
         }
         else if (gpio == 1 && prev_gpio[i] == 0) {
