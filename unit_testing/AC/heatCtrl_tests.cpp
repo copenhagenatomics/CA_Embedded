@@ -12,6 +12,7 @@
 
 /* Real supporting units */
 #include "faultHandlers.c"
+#include "time32.c"
 
 /* UUT */
 #include "HeatCtrl.c"
